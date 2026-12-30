@@ -367,6 +367,104 @@ def _request_has_value(request_parameters: dict[str, Any] | None, name: str) -> 
     return False
 
 
+def _has_meaningful_value(value: Any) -> bool:
+    if value is None or value is False or value == "":
+        return False
+    return not (isinstance(value, (list, tuple, dict, set)) and not value)
+
+
+def _value_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value.lower()
+    if isinstance(value, (list, tuple, set)):
+        return " ".join(_value_text(item) for item in value)
+    if isinstance(value, dict):
+        return " ".join(f"{key}={_value_text(item)}" for key, item in value.items())
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value).lower()
+
+
+def _parameter_pairs(event: CloudTrailEvent) -> tuple[tuple[str, Any], ...]:
+    pairs: list[tuple[str, Any]] = []
+    for mapping in (event.request_parameters, event.response_elements):
+        if not isinstance(mapping, dict):
+            continue
+        for key, value in mapping.items():
+            if _has_meaningful_value(value):
+                pairs.append((str(key).lower(), value))
+    return tuple(pairs)
+
+
+def _condition_triggered(action: ActionMapping, pairs: tuple[tuple[str, Any], ...]) -> bool:
+    if action.when_parameter:
+        lowered = action.when_parameter.lower()
+        for key, value in pairs:
+            if key == lowered and _has_meaningful_value(value):
+                return True
+        return False
+
+    name = action.action.lower()
+
+    def key_or_value_contains(*needles: str) -> bool:
+        for key, value in pairs:
+            text = _value_text(value)
+            haystack = f"{key}={text}"
+            if any(needle in haystack for needle in needles):
+                return True
+        return False
+
+    if "kms:" in name or name.endswith(":decrypt") or "generatedatakey" in name:
+        for key, value in pairs:
+            text = _value_text(value)
+            if "kms" in key or "kms" in text:
+                return True
+            if "server-side-encryption" in key and ("aws:kms" in text):
+                return True
+        return False
+
+    if "acl" in name:
+        return key_or_value_contains("acl", "accesscontrol")
+    if "tag" in name:
+        return key_or_value_contains("tag")
+    if "bypassgovernanceretention" in name:
+        return key_or_value_contains("bypass-governance", "bypassgovernance", "governance")
+    if "legalhold" in name:
+        return key_or_value_contains("legal-hold", "legalhold", "object-lock")
+    if "retention" in name:
+        return key_or_value_contains("retention", "object-lock")
+    if "objectlockconfiguration" in name or "objectlock" in name:
+        return key_or_value_contains("object-lock", "objectlock")
+    if "versioning" in name:
+        return key_or_value_contains("versioning")
+    if "ownership" in name:
+        return key_or_value_contains("ownership", "objectownership")
+    if "replication" in name or "replicatesettings" in name or "readdataforreplication" in name:
+        return key_or_value_contains("replica", "replication", "globaltable")
+
+    return False
+
+
+def triggered_conditional_actions(
+    event: CloudTrailEvent, mapping: OperationMapping
+) -> tuple[ActionMapping, ...]:
+    """Return conditional mapping actions triggered by observed request/response data.
+
+    These are mandatory dependencies that v0.1 does not automatically grant;
+    their presence should exclude a recommendation from the deployable policy.
+    """
+    if not mapping.conditional_actions:
+        return ()
+    pairs = _parameter_pairs(event)
+    if not pairs:
+        return ()
+    return tuple(
+        action
+        for action in mapping.conditional_actions
+        if _condition_triggered(action, pairs)
+    )
+
+
 def resolve_event(event: CloudTrailEvent) -> PermissionResolution:
     """Resolve one normalized CloudTrail event into conservative IAM actions.
 

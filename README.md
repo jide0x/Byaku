@@ -2,9 +2,9 @@
 
 > **See access. Control privilege.**
 
-Byaku is a local-first CLI for analyzing exported AWS CloudTrail activity and producing conservative, evidence-backed IAM policy drafts and security review artifacts.
+Byaku is a local-first CLI for analyzing exported AWS CloudTrail activity and producing conservative, evidence-backed IAM policy drafts and human-readable review artifacts.
 
-**Status:** v0.1 scaffold.
+**Status:** v0.1 core pipeline implemented (offline-only; no AWS credentials required).
 
 ## Install (development)
 
@@ -12,7 +12,7 @@ Byaku is a local-first CLI for analyzing exported AWS CloudTrail activity and pr
 uv sync
 ```
 
-## Intended usage
+## Usage
 
 ```sh
 byaku analyze --logs ./examples/cloudtrail.json \
@@ -23,10 +23,19 @@ byaku generate --logs ./examples/cloudtrail.json \
   --output ./out
 ```
 
-`generate` will write:
+`--logs` accepts a JSON/JSONL/gzip file or a directory of export files. Use
+`--reference-time <UTC ISO-8601>` to make the analysis window deterministic.
 
-- `out/policy.json` — conservative IAM permissions-policy draft
-- `out/evidence.json` — machine-readable mapping and event provenance
-- `out/review.md` — reviewer-friendly findings, gaps, and warnings
+`generate` writes:
 
-No AWS credentials or writes are required. Historical logs cannot prove a complete minimum permission set.
+- `out/policy.json` — clean IAM permissions-policy draft (only when clean, eligible
+  observed permissions exist)
+- `out/evidence.json` — machine-readable event provenance, mapping sources,
+  warnings, and separate denied/failed/unmapped records
+- `out/review.md` — included/excluded permissions, evidence event IDs, principal,
+  UTC analysis window, sensitivity flags, and coverage limitations
+
+No AWS credentials or writes are required. Historical logs cannot prove a
+complete minimum permission set. Denied requests, unsupported operations,
+missing resource ARNs, ambiguous identities, conditional dependencies, and
+incomplete logging coverage never become automatic permission grants.

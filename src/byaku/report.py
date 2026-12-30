@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from byaku.cloudtrail import CloudTrailEvent
-from byaku.permissions import resolve_event
+from byaku.permissions import resolve_event, triggered_conditional_actions
 
 
 @dataclass(frozen=True)
@@ -40,6 +40,7 @@ class RecommendationEvidence:
     warnings: tuple[str, ...] = ()
     principal_attribution_note: str | None = None
     status: str = "observed"
+    unresolved_dependencies: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -244,21 +245,45 @@ def build_evidence(
         recommendations_count = 0
         has_resources = bool(base["resources"])
         principal_known = base["principal"] is not None
+        triggered = triggered_conditional_actions(event, mapping)
         for action_name in resolution.recommended_actions:
             action_info = actions_by_name.get(action_name)
+            resource_less_action = action_info is not None and not action_info.resource_types
             action_warnings = list(resolution.warnings)
-            if not has_resources:
+            if not has_resources and not resource_less_action:
                 action_warnings.append(
                     "No resource ARN observed; permission cannot be scoped and needs manual "
                     "review (no wildcard resource was substituted)."
+                )
+            if resource_less_action:
+                action_warnings.append(
+                    "Verified action has no resource-level IAM support; Resource '*' is "
+                    "required by AWS documentation."
                 )
             if not principal_known:
                 action_warnings.append(
                     "Principal attribution is ambiguous or unresolved; recommendation needs "
                     "manual review."
                 )
+            role = action_info.resource_role if action_info else None
+            applicable_triggered = tuple(
+                condition
+                for condition in triggered
+                if condition.resource_role in (None, role) or role is None
+            )
+            unresolved_dependencies = tuple(
+                dict.fromkeys(condition.action for condition in applicable_triggered)
+            )
+            for dependency in unresolved_dependencies:
+                action_warnings.append(
+                    f"Unresolved mandatory dependency {dependency}; excluded from automatic "
+                    "policy grants."
+                )
+            resource_requirement_met = has_resources or resource_less_action
             recommendation_status = (
-                "observed" if has_resources and principal_known else "inferred_needs_review"
+                "observed"
+                if resource_requirement_met and principal_known
+                else "inferred_needs_review"
             )
             recommendations.append(
                 RecommendationEvidence(
@@ -268,13 +293,14 @@ def build_evidence(
                     succeeded=True,
                     access_level=action_info.access_level if action_info else None,
                     resource_types=action_info.resource_types if action_info else (),
-                    resource_role=action_info.resource_role if action_info else None,
+                    resource_role=role,
                     sensitive=(
                         mapping.is_sensitive
                         or (action_info.is_sensitive if action_info else False)
                     ),
                     warnings=_dedupe(action_warnings),
                     status=recommendation_status,
+                    unresolved_dependencies=unresolved_dependencies,
                 )
             )
             recommendations_count += 1
@@ -283,10 +309,19 @@ def build_evidence(
         if recommendations_count:
             for warning in resolution.warnings:
                 report_warnings.append(f"{event_label}: {warning}")
-            if not has_resources:
+            all_actions_need_resources = all(
+                actions_by_name.get(name) is not None and bool(actions_by_name[name].resource_types)
+                for name in resolution.recommended_actions
+            )
+            if not has_resources and all_actions_need_resources:
                 report_warnings.append(
                     f"{event_label}: No resource ARN observed; permission cannot be scoped "
                     "and needs manual review (no wildcard resource was substituted)."
+                )
+            if not has_resources and not all_actions_need_resources:
+                report_warnings.append(
+                    f"{event_label}: Verified action has no resource-level IAM support; "
+                    "Resource '*' is required by AWS documentation."
                 )
             if not principal_known:
                 report_warnings.append(
@@ -337,6 +372,163 @@ def write_evidence_json(report: EvidenceReport, path: str | Path) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
         json.dumps(evidence_to_dict(report), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return output_path
+
+
+def _format_iso(value: datetime | None) -> str:
+    if value is None:
+        return "unknown"
+    return value.astimezone(UTC).isoformat()
+
+
+def _format_resources(resources: tuple[str, ...]) -> str:
+    if not resources:
+        return "(none observed)"
+    return ", ".join(f"`{resource}`" for resource in resources)
+
+
+def render_review_markdown(
+    report: EvidenceReport,
+    draft: Any,
+    filter_result: Any | None = None,
+) -> str:
+    """Render a human-readable review.md with provenance and coverage limits."""
+    lines: list[str] = ["# Byaku Review", "", "## Analysis", ""]
+    lines.append(f"- Principal: `{draft.principal_arn}`")
+    if filter_result is not None:
+        lines.append(
+            f"- Analysis window (UTC): `{_format_iso(filter_result.window_start)}` to "
+            f"`{_format_iso(filter_result.reference_time)}` "
+            f"(last {filter_result.days} day(s))"
+        )
+        lines.append(
+            f"- Events considered: {len(filter_result.events)} in scope of "
+            f"{filter_result.total_events} total"
+        )
+        excluded_filtered = (
+            filter_result.excluded_other_principal
+            + filter_result.excluded_ambiguous
+            + filter_result.excluded_outside_window
+            + filter_result.excluded_future
+        )
+        if excluded_filtered:
+            lines.append(f"- Events excluded before evidence collection: {excluded_filtered}")
+    lines.append(f"- Review generated at (UTC): `{_format_iso(report.generated_at)}`")
+    lines.append(f"- Included policy statements: {len(draft.statements)}")
+    included_decisions = list(draft.included_decisions)
+    excluded_decisions = list(draft.excluded_decisions)
+    lines.append(f"- Included evidence records: {len(included_decisions)}")
+    lines.append(f"- Excluded evidence records: {len(excluded_decisions)}")
+    lines.append("")
+
+    lines.append("## Included permissions")
+    lines.append("")
+    if not draft.has_deployable_policy:
+        lines.append(
+            "No deployable policy was generated. No eligible observed permissions passed the "
+            "verified mapping, principal, resource scoping, and dependency checks."
+        )
+        lines.append("")
+    else:
+        grouped: dict[str, list[Any]] = {}
+        for decision in included_decisions:
+            grouped.setdefault(decision.action, []).append(decision)
+        for action in sorted(grouped):
+            records = grouped[action]
+            resources = sorted({r for record in records for r in record.resources})
+            event_ids = sorted(
+                {record.event_id for record in records if record.event_id}
+            )
+            operations = sorted({record.observed_operation for record in records})
+            sources = sorted(
+                {source for record in records for source in record.mapping_source}
+            )
+            sensitive = any(record.sensitive for record in records)
+            lines.append(f"### `{action}`")
+            lines.append("")
+            lines.append(f"- Resources: {_format_resources(tuple(resources))}")
+            lines.append(
+                "- Evidence event IDs: "
+                + (", ".join(f"`{event_id}`" for event_id in event_ids) or "(none)")
+            )
+            lines.append(
+                "- Observed operations: " + ", ".join(f"`{op}`" for op in operations)
+            )
+            lines.append(f"- Sensitive: {'yes - manual review required' if sensitive else 'no'}")
+            if sources:
+                lines.append("- Mapping sources: " + ", ".join(sources))
+            lines.append("")
+
+    lines.append("## Excluded permissions and operations")
+    lines.append("")
+    non_denied = [d for d in excluded_decisions if d.status != "denied"]
+    if not non_denied:
+        lines.append("None.")
+    else:
+        for decision in non_denied:
+            label = decision.action or decision.observed_operation
+            event_label = decision.event_id or "unknown"
+            lines.append(
+                f"- `{label}` — status `{decision.status}`; operation "
+                f"`{decision.observed_operation}`; event `{event_label}`; "
+                f"resources: {_format_resources(decision.resources)}; "
+                f"sensitive: {'yes' if decision.sensitive else 'no'}; "
+                f"reason: {decision.reason}"
+            )
+    lines.append("")
+
+    lines.append("## Denied requests")
+    lines.append("")
+    denied = [d for d in excluded_decisions if d.status == "denied"]
+    if not denied:
+        lines.append("None.")
+    else:
+        lines.append(
+            "Denied requests are reported separately and are not treated as required permissions."
+        )
+        lines.append("")
+        for decision in denied:
+            event_label = decision.event_id or "unknown"
+            lines.append(
+                f"- `{decision.observed_operation}` — event `{event_label}`; "
+                f"principal: `{decision.principal or 'unresolved/ambiguous'}`; "
+                f"resources: {_format_resources(decision.resources)}; "
+                f"reason: {decision.reason}"
+            )
+    lines.append("")
+
+    lines.append("## Coverage limitations")
+    lines.append("")
+    coverage: list[str] = [f"- {warning}" for warning in report.warnings]
+    if filter_result is not None:
+        coverage.extend(f"- {warning}" for warning in filter_result.warnings)
+    coverage.append(
+        "- This is a draft based only on exported CloudTrail events. CloudTrail coverage may be "
+        "incomplete; absence of an event does not prove a permission is unnecessary."
+    )
+    coverage.append(
+        "- Effective access can also depend on SCPs, permissions boundaries, resource policies, "
+        "VPC endpoints, and KMS key policies not visible in these logs."
+    )
+    lines.extend(dict.fromkeys(coverage))
+    lines.append("")
+
+    return "\n".join(lines)
+
+
+def write_review_markdown(
+    report: EvidenceReport,
+    draft: Any,
+    path: str | Path,
+    filter_result: Any | None = None,
+) -> Path:
+    """Write review.md to disk."""
+    output_path = Path(path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        render_review_markdown(report, draft, filter_result=filter_result),
         encoding="utf-8",
     )
     return output_path

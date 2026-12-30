@@ -42,9 +42,9 @@ def _validate_common(logs: Path, principal: str, days: int) -> None:
     if not principal.strip():
         raise typer.BadParameter("Principal ARN cannot be empty.", param_hint="--principal")
     if not logs.exists():
-        raise typer.BadParameter(f"Log file does not exist: {logs}", param_hint="--logs")
-    if not logs.is_file():
-        raise typer.BadParameter(f"Log path is not a file: {logs}", param_hint="--logs")
+        raise typer.BadParameter(f"Log path does not exist: {logs}", param_hint="--logs")
+    if not logs.is_file() and not logs.is_dir():
+        raise typer.BadParameter(f"Log path is not a file or directory: {logs}", param_hint="--logs")
 
 
 def _read_logs(logs: Path) -> list[CloudTrailEvent]:
@@ -61,9 +61,10 @@ def analyze(
         ...,
         "--logs",
         exists=True,
-        dir_okay=False,
+        file_okay=True,
+        dir_okay=True,
         readable=True,
-        help="Path to exported CloudTrail JSON.",
+        help="Path to an exported CloudTrail JSON file or directory of export files.",
     ),
     principal: str = typer.Option(
         ...,
@@ -97,9 +98,10 @@ def generate(
         ...,
         "--logs",
         exists=True,
-        dir_okay=False,
+        file_okay=True,
+        dir_okay=True,
         readable=True,
-        help="Path to exported CloudTrail JSON.",
+        help="Path to an exported CloudTrail JSON file or directory of export files.",
     ),
     principal: str = typer.Option(
         ...,

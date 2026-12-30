@@ -149,3 +149,99 @@ def test_missing_user_identity_is_tolerated():
     event = normalize_event(raw)
     assert isinstance(event, CloudTrailEvent)
     assert event.identity.canonical_principal_arn is None
+
+
+def test_assumed_role_mismatched_issuer_is_ambiguous():
+    raw = make_event(
+        userIdentity={
+            "type": "AssumedRole",
+            "arn": "arn:aws:sts::123456789012:assumed-role/payment-service/session",
+            "sessionContext": {
+                "sessionIssuer": {
+                    "type": "Role",
+                    "arn": "arn:aws:iam::123456789012:role/other-role",
+                }
+            },
+        }
+    )
+    identity = normalize_event(raw).identity
+    assert identity.attribution_status == "ambiguous"
+    assert identity.canonical_principal_arn is None
+    assert "does not match" in (identity.attribution_note or "")
+
+
+def test_assumed_role_without_issuer_is_unresolved():
+    raw = make_event(
+        userIdentity={
+            "type": "AssumedRole",
+            "arn": "arn:aws:sts::123456789012:assumed-role/payment-service/session",
+        }
+    )
+    identity = normalize_event(raw).identity
+    assert identity.attribution_status == "unresolved"
+    assert identity.canonical_principal_arn is None
+
+
+def test_jsonl_input(tmp_path: Path):
+    path = tmp_path / "events.jsonl"
+    path.write_text(
+        "\n".join(json.dumps(make_event(eventID=f"e{i}", eventTime=f"2026-12-0{i}T00:00:00Z")) for i in (1, 2)) + "\n",
+        encoding="utf-8",
+    )
+    events = load_events(path)
+    assert [event.event_id for event in events] == ["e1", "e2"]
+
+
+def test_gzip_input(tmp_path: Path):
+    import gzip
+
+    path = tmp_path / "export.json.gz"
+    payload = json.dumps({"Records": [make_event()]}).encode("utf-8")
+    path.write_bytes(gzip.compress(payload))
+    events = load_events(path)
+    assert len(events) == 1
+    assert events[0].event_id == "evt-1"
+
+
+def test_directory_with_multiple_files(tmp_path: Path):
+    nested = tmp_path / "export" / "2026"
+    nested.mkdir(parents=True)
+    (nested / "part-1.json").write_text(
+        json.dumps({"Records": [make_event(eventID="a")]}), encoding="utf-8"
+    )
+    (nested / "part-2.json").write_text(json.dumps([make_event(eventID="b")]), encoding="utf-8")
+    (nested / "ignore.txt").write_text("not a log", encoding="utf-8")
+    events = load_events(tmp_path / "export")
+    assert [event.event_id for event in events] == ["a", "b"]
+
+
+def test_event_history_envelope():
+    inner = make_event()
+    data = {"Events": [{"CloudTrailEvent": json.dumps(inner)}]}
+    events = parse_cloudtrail_data(data)
+    assert len(events) == 1
+    assert events[0].event_name == "GetObject"
+    assert events[0].identity.canonical_principal_arn == "arn:aws:iam::123456789012:user/alice"
+
+
+def test_event_history_fallback_fields():
+    inner = make_event()
+    del inner["eventID"]
+    inner.pop("eventTime")
+    wrapper = {
+        "EventId": "wrapper-id",
+        "EventTime": "2026-12-02T00:00:00Z",
+        "CloudTrailEvent": json.dumps(inner),
+    }
+    events = parse_cloudtrail_data({"Events": [wrapper]})
+    assert events[0].event_id == "wrapper-id"
+    assert events[0].event_time == datetime(2026, 12, 2, tzinfo=UTC)
+
+
+def test_bad_jsonl_line_reports_line(tmp_path: Path):
+    path = tmp_path / "bad.jsonl"
+    path.write_text(
+        json.dumps(make_event()) + "\n" + "{broken\n", encoding="utf-8"
+    )
+    with pytest.raises(InvalidLogFormatError, match="line 2"):
+        load_events(path)

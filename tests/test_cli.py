@@ -90,6 +90,25 @@ def test_analyze_reports_malformed_json(tmp_path) -> None:
     assert "not valid JSON" in result.output
 
 
+def test_analyze_accepts_log_directory(tmp_path) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    _write_log(log_dir / "part-1.json")
+    _write_log(log_dir / "part-2.json")
+    result = runner.invoke(
+        app,
+        [
+            "analyze",
+            "--logs",
+            str(log_dir),
+            "--principal",
+            "arn:aws:iam::123456789012:user/alice",
+        ],
+    )
+    assert result.exit_code == 0
+    assert "Loaded events: 4" in result.output
+
+
 def test_generate_loads_events_before_placeholder(tmp_path) -> None:
     log = tmp_path / "cloudtrail.json"
     _write_log(log)

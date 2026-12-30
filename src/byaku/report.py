@@ -350,9 +350,11 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
-def evidence_to_dict(report: EvidenceReport) -> dict[str, Any]:
+def evidence_to_dict(
+    report: EvidenceReport, validation: Any | None = None
+) -> dict[str, Any]:
     """Convert an EvidenceReport into JSON-serializable data."""
-    return {
+    data = {
         "schema_version": 1,
         "generated_at": _jsonable(report.generated_at),
         "recommendations": [_jsonable(asdict(item)) for item in report.recommendations],
@@ -364,14 +366,19 @@ def evidence_to_dict(report: EvidenceReport) -> dict[str, Any]:
         ],
         "warnings": list(report.warnings),
     }
+    if validation is not None:
+        data["policy_validation"] = _jsonable(asdict(validation))
+    return data
 
 
-def write_evidence_json(report: EvidenceReport, path: str | Path) -> Path:
+def write_evidence_json(
+    report: EvidenceReport, path: str | Path, validation: Any | None = None
+) -> Path:
     """Write an evidence report to a UTF-8 JSON file."""
     output_path = Path(path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
-        json.dumps(evidence_to_dict(report), indent=2) + "\n",
+        json.dumps(evidence_to_dict(report, validation=validation), indent=2) + "\n",
         encoding="utf-8",
     )
     return output_path
@@ -393,6 +400,7 @@ def render_review_markdown(
     report: EvidenceReport,
     draft: Any,
     filter_result: Any | None = None,
+    validation: Any | None = None,
 ) -> str:
     """Render a human-readable review.md with provenance and coverage limits."""
     lines: list[str] = ["# Byaku Review", "", "## Analysis", ""]
@@ -499,6 +507,39 @@ def render_review_markdown(
             )
     lines.append("")
 
+    lines.append("## AWS IAM Access Analyzer validation")
+    lines.append("")
+    if validation is None:
+        lines.append(
+            "Not requested (offline mode). No live AWS API validation was performed."
+        )
+    elif validation.status == "not_run":
+        lines.append(f"Not run: {validation.error or 'validation was skipped.'}")
+    elif validation.status == "failed":
+        lines.append(
+            "Validation failed to run: "
+            f"{validation.error or 'unknown error'}. The generated policy was NOT validated."
+        )
+    elif validation.status == "passed":
+        lines.append(
+            "Passed: AWS IAM Access Analyzer returned no findings. This does not prove the "
+            "policy is sufficient for the workload."
+        )
+    else:
+        lines.append(
+            f"Findings ({len(validation.findings)}): Access Analyzer reported the following "
+            "issues. Findings do not prove policy sufficiency."
+        )
+        lines.append("")
+        for finding in validation.findings:
+            link = (
+                f" ({finding.learn_more_link})" if finding.learn_more_link else ""
+            )
+            lines.append(
+                f"- [{finding.finding_type}] `{finding.issue_code}`: {finding.message}{link}"
+            )
+    lines.append("")
+
     lines.append("## Coverage limitations")
     lines.append("")
     coverage: list[str] = [f"- {warning}" for warning in report.warnings]
@@ -523,12 +564,15 @@ def write_review_markdown(
     draft: Any,
     path: str | Path,
     filter_result: Any | None = None,
+    validation: Any | None = None,
 ) -> Path:
     """Write review.md to disk."""
     output_path = Path(path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
-        render_review_markdown(report, draft, filter_result=filter_result),
+        render_review_markdown(
+            report, draft, filter_result=filter_result, validation=validation
+        ),
         encoding="utf-8",
     )
     return output_path

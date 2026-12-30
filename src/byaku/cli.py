@@ -16,6 +16,7 @@ from byaku.cloudtrail import CloudTrailError, CloudTrailEvent, load_events
 from byaku.identity import IdentityFilterError, filter_events
 from byaku.policy import build_policy, policy_to_dict
 from byaku.report import build_evidence, evidence_to_dict, render_review_markdown
+from byaku.validation import PolicyValidationResult, validate_policy_document
 
 app = typer.Typer(
     name="byaku",
@@ -63,6 +64,16 @@ OutputOption = Annotated[
         "--output",
         "-o",
         help="Directory where policy.json, evidence.json, and review.md are written.",
+    ),
+]
+ValidatePolicyOption = Annotated[
+    bool,
+    typer.Option(
+        "--validate-policy",
+        help=(
+            "Opt in to AWS IAM Access Analyzer ValidatePolicy via boto3. Requires AWS "
+            "credentials and network; policy.json is still written to disk."
+        ),
     ),
 ]
 
@@ -206,6 +217,7 @@ def generate(
     days: DaysOption = 30,
     output: OutputOption = Path("./out"),
     reference_time: ReferenceTimeOption = None,
+    validate_policy: ValidatePolicyOption = False,
 ) -> None:
     """Generate policy.json, evidence.json, and review.md review artifacts."""
     _validate_common(logs, principal, days)
@@ -220,12 +232,27 @@ def generate(
     draft = build_policy(evidence, filtered.principal_arn)
 
     policy_document = policy_to_dict(draft)
+    validation_result: PolicyValidationResult | None = None
+    if validate_policy:
+        if policy_document is None:
+            validation_result = PolicyValidationResult(
+                status="not_run",
+                error="No deployable policy was generated; validation skipped.",
+            )
+        else:
+            validation_result = validate_policy_document(policy_document)
+
     contents: dict[str, str | None] = {
         "policy.json": (
             None if policy_document is None else json.dumps(policy_document, indent=2) + "\n"
         ),
-        "evidence.json": json.dumps(evidence_to_dict(evidence), indent=2) + "\n",
-        "review.md": render_review_markdown(evidence, draft, filter_result=filtered),
+        "evidence.json": json.dumps(
+            evidence_to_dict(evidence, validation=validation_result), indent=2
+        )
+        + "\n",
+        "review.md": render_review_markdown(
+            evidence, draft, filter_result=filtered, validation=validation_result
+        ),
     }
     try:
         _write_artifacts(output, contents)
@@ -241,6 +268,26 @@ def generate(
         typer.echo("No deployable policy generated; policy.json was not written.")
     typer.echo(f"Evidence: {output / 'evidence.json'}")
     typer.echo(f"Review: {output / 'review.md'}")
+    if validation_result is not None:
+        if validation_result.status == "passed":
+            typer.echo("AWS IAM Access Analyzer validation: passed (no findings).")
+        elif validation_result.status == "findings":
+            typer.echo(
+                "AWS IAM Access Analyzer validation: "
+                f"{len(validation_result.findings)} finding(s); see review.md."
+            )
+        elif validation_result.status == "not_run":
+            typer.echo(
+                "AWS IAM Access Analyzer validation: not run "
+                f"({validation_result.error or 'skipped'})."
+            )
+        else:
+            typer.echo(
+                "AWS IAM Access Analyzer validation failed to run: "
+                f"{validation_result.error or 'unknown error'}",
+                err=True,
+            )
+            raise typer.Exit(code=1)
 
 
 def main() -> None:

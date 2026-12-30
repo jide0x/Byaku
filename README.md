@@ -26,6 +26,17 @@ byaku generate --logs ./examples/cloudtrail.json \
 `--logs` accepts a JSON/JSONL/gzip file or a directory of export files. Use
 `--reference-time <UTC ISO-8601>` to make the analysis window deterministic.
 
+Policy validation is opt-in and requires AWS credentials/network:
+
+```sh
+byaku generate ... --validate-policy
+```
+
+This calls AWS IAM Access Analyzer `ValidatePolicy` via boto3 and records findings
+in `review.md` and `evidence.json`. It validates policy language/security findings,
+not whether the policy is sufficient for the workload. Without the flag, the
+pipeline remains completely offline.
+
 `generate` writes:
 
 - `out/policy.json` — clean IAM permissions-policy draft (only when clean, eligible

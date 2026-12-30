@@ -404,7 +404,7 @@ def resolve_event(event: CloudTrailEvent) -> PermissionResolution:
             warnings=(
                 (
                     f"No verified mapping for {event.event_source} / {event.event_name}; "
-                    "not added to policy."
+                    "unsupported operation left unmapped without a speculative permission."
                 ),
             ),
         )

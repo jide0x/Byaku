@@ -1,0 +1,556 @@
+{
+  "schema_version": 1,
+  "verified_on": "2026-12-30",
+  "sources": {
+    "s3_service_authorization": "https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazons3.html",
+    "s3_api_permissions": "https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html",
+    "dynamodb_service_authorization": "https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazondynamodb.html",
+    "dynamodb_api_permissions": "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/api-permissions-reference.html",
+    "sqs_service_authorization": "https://docs.aws.amazon.com/service-authorization/latest/reference/list_sqs.html",
+    "sqs_api_permissions": "https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-api-permissions-reference.html"
+  },
+  "services": {
+    "s3.amazonaws.com": {
+      "service_prefix": "s3",
+      "display_name": "Amazon S3",
+      "sources": ["s3_service_authorization", "s3_api_permissions"],
+      "operations": {
+        "GetObject": {
+          "actions": [
+            {"action": "s3:GetObject", "requirement": "required", "resource_types": ["object", "accesspointobject"], "access_level": "Read"},
+            {"action": "s3:GetObjectVersion", "requirement": "alternative", "replaces": "s3:GetObject", "when": "request specifies versionId", "when_parameter": "versionId", "resource_types": ["object", "accesspointobject"], "access_level": "Read"},
+            {"action": "kms:Decrypt", "requirement": "conditional", "when": "object is encrypted with an AWS KMS customer managed key", "resource_types": [], "access_level": "Read"},
+            {"action": "s3:GetObjectTagging", "requirement": "conditional", "when": "request asks for the object's tag set", "resource_types": ["object", "accesspointobject"], "access_level": "Read"},
+            {"action": "s3:GetObjectLegalHold", "requirement": "conditional", "when": "request asks for Object Lock legal hold status", "resource_types": ["object", "accesspointobject"], "access_level": "Read"},
+            {"action": "s3:GetObjectRetention", "requirement": "conditional", "when": "request asks for Object Lock retention settings", "resource_types": ["object", "accesspointobject"], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "GetObjectVersion replaces GetObject only when the request specifies a versionId.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "HeadObject": {
+          "actions": [
+            {"action": "s3:GetObject", "requirement": "required", "resource_types": ["object", "accesspointobject"], "access_level": "Read"},
+            {"action": "s3:GetObjectLegalHold", "requirement": "conditional", "when": "request asks for Object Lock legal hold status", "resource_types": ["object", "accesspointobject"], "access_level": "Read"},
+            {"action": "s3:GetObjectRetention", "requirement": "conditional", "when": "request asks for Object Lock retention settings", "resource_types": ["object", "accesspointobject"], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "There is no s3:HeadObject IAM action; HeadObject requires s3:GetObject.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "PutObject": {
+          "actions": [
+            {"action": "s3:PutObject", "requirement": "required", "resource_types": ["object", "accesspointobject"], "access_level": "Write"},
+            {"action": "s3:PutObjectAcl", "requirement": "conditional", "when": "request supplies an object ACL", "resource_types": ["object", "accesspointobject"], "access_level": "Permissions management, Write"},
+            {"action": "s3:PutObjectTagging", "requirement": "conditional", "when": "request supplies object tags", "resource_types": ["object", "accesspointobject"], "access_level": "Tagging, Write"},
+            {"action": "kms:GenerateDataKey", "requirement": "conditional", "when": "object is encrypted with an AWS KMS customer managed key", "resource_types": [], "access_level": "Write"},
+            {"action": "s3:PutObjectRetention", "requirement": "conditional", "when": "request sets Object Lock retention", "resource_types": ["object", "accesspointobject"], "access_level": "Write"},
+            {"action": "s3:PutObjectLegalHold", "requirement": "conditional", "when": "request applies an Object Lock legal hold", "resource_types": ["object", "accesspointobject"], "access_level": "Write"}
+          ],
+          "sensitive": false,
+          "notes": "Conditional permissions are only needed when the request uses those features; Byaku does not add them automatically.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "DeleteObject": {
+          "actions": [
+            {"action": "s3:DeleteObject", "requirement": "required", "resource_types": ["object", "accesspointobject"], "access_level": "Write"},
+            {"action": "s3:DeleteObjectVersion", "requirement": "alternative", "replaces": "s3:DeleteObject", "when": "request specifies versionId", "when_parameter": "versionId", "resource_types": ["object", "accesspointobject"], "access_level": "Write"},
+            {"action": "s3:BypassGovernanceRetention", "requirement": "conditional", "when": "object is protected by Object Lock governance mode and the request bypasses it", "resource_types": ["object", "accesspointobject"], "access_level": "Permissions management, Write"}
+          ],
+          "sensitive": true,
+          "notes": "Deleting objects is destructive and should be reviewed.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "DeleteObjects": {
+          "actions": [
+            {"action": "s3:DeleteObject", "requirement": "required", "resource_types": ["object", "accesspointobject"], "access_level": "Write"},
+            {"action": "s3:DeleteObjectVersion", "requirement": "alternative", "replaces": "s3:DeleteObject", "when": "request specifies versionId", "when_parameter": "versionId", "resource_types": ["object", "accesspointobject"], "access_level": "Write"},
+            {"action": "s3:BypassGovernanceRetention", "requirement": "conditional", "when": "objects are protected by Object Lock governance mode and the request bypasses it", "resource_types": ["object", "accesspointobject"], "access_level": "Permissions management, Write"}
+          ],
+          "sensitive": true,
+          "notes": "Batch delete operation; one event may reference multiple objects.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "CopyObject": {
+          "actions": [
+            {"action": "s3:GetObject", "requirement": "required", "resource_role": "source", "resource_types": ["object", "accesspointobject"], "access_level": "Read"},
+            {"action": "s3:GetObjectVersion", "requirement": "alternative", "replaces": "s3:GetObject", "when": "request specifies versionId for source object", "when_parameter": "versionId", "resource_role": "source", "resource_types": ["object", "accesspointobject"], "access_level": "Read"},
+            {"action": "kms:Decrypt", "requirement": "conditional", "when": "source object is encrypted with an AWS KMS customer managed key", "resource_role": "source", "resource_types": [], "access_level": "Read"},
+            {"action": "s3:PutObject", "requirement": "required", "resource_role": "destination", "resource_types": ["object", "accesspointobject"], "access_level": "Write"},
+            {"action": "s3:PutObjectAcl", "requirement": "conditional", "when": "request supplies an ACL for the destination object", "resource_role": "destination", "resource_types": ["object", "accesspointobject"], "access_level": "Permissions management, Write"},
+            {"action": "s3:PutObjectTagging", "requirement": "conditional", "when": "request supplies tags for the destination object", "resource_role": "destination", "resource_types": ["object", "accesspointobject"], "access_level": "Tagging, Write"},
+            {"action": "kms:GenerateDataKey", "requirement": "conditional", "when": "destination object is encrypted with an AWS KMS customer managed key", "resource_role": "destination", "resource_types": [], "access_level": "Write"},
+            {"action": "s3:PutObjectRetention", "requirement": "conditional", "when": "request sets Object Lock retention on the destination object", "resource_role": "destination", "resource_types": ["object", "accesspointobject"], "access_level": "Write"},
+            {"action": "s3:PutObjectLegalHold", "requirement": "conditional", "when": "request applies an Object Lock legal hold to the destination object", "resource_role": "destination", "resource_types": ["object", "accesspointobject"], "access_level": "Write"}
+          ],
+          "sensitive": false,
+          "notes": "There is no s3:CopyObject IAM action; CopyObject requires read on the source object and write on the destination object.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "ListObjects": {
+          "actions": [
+            {"action": "s3:ListBucket", "requirement": "required", "resource_types": ["bucket", "accesspoint"], "access_level": "List"},
+            {"action": "s3:GetObjectAcl", "requirement": "conditional", "when": "request displays object owner information", "resource_types": ["object", "accesspointobject"], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "There is no s3:ListObjects IAM action; ListObjects requires s3:ListBucket.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "ListObjectsV2": {
+          "actions": [
+            {"action": "s3:ListBucket", "requirement": "required", "resource_types": ["bucket", "accesspoint"], "access_level": "List"},
+            {"action": "s3:GetObjectAcl", "requirement": "conditional", "when": "request displays object owner information", "resource_types": ["object", "accesspointobject"], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "There is no s3:ListObjectsV2 IAM action; ListObjectsV2 requires s3:ListBucket.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "ListObjectVersions": {
+          "actions": [
+            {"action": "s3:ListBucketVersions", "requirement": "required", "resource_types": ["bucket", "accesspoint"], "access_level": "List"}
+          ],
+          "sensitive": false,
+          "notes": "There is no s3:ListObjectVersions IAM action; requires s3:ListBucketVersions.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "HeadBucket": {
+          "actions": [
+            {"action": "s3:ListBucket", "requirement": "required", "resource_types": ["bucket", "accesspoint"], "access_level": "List"}
+          ],
+          "sensitive": false,
+          "notes": "There is no s3:HeadBucket IAM action; HeadBucket requires s3:ListBucket.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "ListBuckets": {
+          "actions": [
+            {"action": "s3:ListAllMyBuckets", "requirement": "required", "resource_types": [], "access_level": "List"}
+          ],
+          "sensitive": false,
+          "notes": "Account-level operation; s3:ListAllMyBuckets has no resource-level scoping.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "CreateBucket": {
+          "actions": [
+            {"action": "s3:CreateBucket", "requirement": "required", "resource_types": ["bucket"], "access_level": "Write"},
+            {"action": "s3:PutBucketAcl", "requirement": "conditional", "when": "request sets a bucket ACL", "resource_types": ["bucket"], "access_level": "Permissions management, Write"},
+            {"action": "s3:PutBucketObjectLockConfiguration", "requirement": "conditional", "when": "request enables Object Lock", "resource_types": ["bucket"], "access_level": "Write"},
+            {"action": "s3:PutBucketVersioning", "requirement": "conditional", "when": "request enables Object Lock/versioning on creation", "resource_types": ["bucket"], "access_level": "Write"},
+            {"action": "s3:PutBucketOwnershipControls", "requirement": "conditional", "when": "request specifies S3 Object Ownership", "resource_types": ["bucket"], "access_level": "Permissions management, Write"}
+          ],
+          "sensitive": false,
+          "notes": "Conditional permissions depend on optional CreateBucket request settings.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "DeleteBucket": {
+          "actions": [
+            {"action": "s3:DeleteBucket", "requirement": "required", "resource_types": ["bucket"], "access_level": "Write"}
+          ],
+          "sensitive": true,
+          "notes": "Deleting a bucket is destructive and should be reviewed.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "CreateMultipartUpload": {
+          "actions": [
+            {"action": "s3:PutObject", "requirement": "required", "resource_types": ["object", "accesspointobject"], "access_level": "Write"},
+            {"action": "s3:PutObjectAcl", "requirement": "conditional", "when": "request sets an ACL for the uploaded object", "resource_types": ["object", "accesspointobject"], "access_level": "Permissions management, Write"},
+            {"action": "s3:PutObjectTagging", "requirement": "conditional", "when": "request adds tags to the uploaded object", "resource_types": ["object", "accesspointobject"], "access_level": "Tagging, Write"},
+            {"action": "kms:GenerateDataKey", "requirement": "conditional", "when": "upload is encrypted with an AWS KMS customer managed key", "resource_types": [], "access_level": "Write"},
+            {"action": "s3:PutObjectRetention", "requirement": "conditional", "when": "request sets Object Lock retention", "resource_types": ["object", "accesspointobject"], "access_level": "Write"},
+            {"action": "s3:PutObjectLegalHold", "requirement": "conditional", "when": "request applies an Object Lock legal hold", "resource_types": ["object", "accesspointobject"], "access_level": "Write"}
+          ],
+          "sensitive": false,
+          "notes": "There is no s3:CreateMultipartUpload IAM action; it requires s3:PutObject.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "UploadPart": {
+          "actions": [
+            {"action": "s3:PutObject", "requirement": "required", "resource_types": ["object", "accesspointobject"], "access_level": "Write"},
+            {"action": "kms:GenerateDataKey", "requirement": "conditional", "when": "part is encrypted with an AWS KMS customer managed key", "resource_types": [], "access_level": "Write"}
+          ],
+          "sensitive": false,
+          "notes": "There is no s3:UploadPart IAM action; it requires s3:PutObject.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "CompleteMultipartUpload": {
+          "actions": [
+            {"action": "s3:PutObject", "requirement": "required", "resource_types": ["object", "accesspointobject"], "access_level": "Write"},
+            {"action": "kms:Decrypt", "requirement": "conditional", "when": "completed object is encrypted with an AWS KMS customer managed key", "resource_types": [], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "There is no s3:CompleteMultipartUpload IAM action; it requires s3:PutObject.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "AbortMultipartUpload": {
+          "actions": [
+            {"action": "s3:AbortMultipartUpload", "requirement": "required", "resource_types": ["object", "accesspointobject"], "access_level": "Write"}
+          ],
+          "sensitive": false,
+          "notes": "Direct mapping except for s3-object-lambda variants not included in v0.1.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "ListMultipartUploads": {
+          "actions": [
+            {"action": "s3:ListBucketMultipartUploads", "requirement": "required", "resource_types": ["bucket"], "access_level": "List"}
+          ],
+          "sensitive": false,
+          "notes": "Bucket-level action; no s3:ListMultipartUploads IAM action.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "ListParts": {
+          "actions": [
+            {"action": "s3:ListMultipartUploadParts", "requirement": "required", "resource_types": ["object", "accesspointobject"], "access_level": "List"},
+            {"action": "kms:Decrypt", "requirement": "conditional", "when": "multipart upload is encrypted with an AWS KMS customer managed key", "resource_types": [], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "No s3:ListParts IAM action; requires s3:ListMultipartUploadParts.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "GetObjectTagging": {
+          "actions": [
+            {"action": "s3:GetObjectTagging", "requirement": "required", "resource_types": ["object", "accesspointobject"], "access_level": "Read"},
+            {"action": "s3:GetObjectVersionTagging", "requirement": "alternative", "replaces": "s3:GetObjectTagging", "when": "request specifies versionId", "when_parameter": "versionId", "resource_types": ["object", "accesspointobject"], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "Versioned requests use s3:GetObjectVersionTagging.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "PutObjectTagging": {
+          "actions": [
+            {"action": "s3:PutObjectTagging", "requirement": "required", "resource_types": ["object", "accesspointobject"], "access_level": "Tagging, Write"},
+            {"action": "s3:PutObjectVersionTagging", "requirement": "alternative", "replaces": "s3:PutObjectTagging", "when": "request specifies versionId", "when_parameter": "versionId", "resource_types": ["object", "accesspointobject"], "access_level": "Tagging, Write"}
+          ],
+          "sensitive": false,
+          "notes": "Versioned requests use s3:PutObjectVersionTagging.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        },
+        "DeleteObjectTagging": {
+          "actions": [
+            {"action": "s3:DeleteObjectTagging", "requirement": "required", "resource_types": ["object", "accesspointobject"], "access_level": "Tagging, Write"},
+            {"action": "s3:DeleteObjectVersionTagging", "requirement": "alternative", "replaces": "s3:DeleteObjectTagging", "when": "request specifies versionId", "when_parameter": "versionId", "resource_types": ["object", "accesspointobject"], "access_level": "Tagging, Write"}
+          ],
+          "sensitive": false,
+          "notes": "Versioned requests use s3:DeleteObjectVersionTagging.",
+          "sources": ["s3_service_authorization", "s3_api_permissions"]
+        }
+      }
+    },
+    "dynamodb.amazonaws.com": {
+      "service_prefix": "dynamodb",
+      "display_name": "Amazon DynamoDB",
+      "sources": ["dynamodb_service_authorization", "dynamodb_api_permissions"],
+      "operations": {
+        "GetItem": {
+          "actions": [
+            {"action": "dynamodb:GetItem", "requirement": "required", "resource_types": ["table"], "access_level": "Read"},
+            {"action": "dynamodb:ReadDataForReplication", "requirement": "conditional", "when": "reading from a multi-account global table replica", "resource_types": ["table"], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "ReadDataForReplication is only relevant for multi-account global table replica access.",
+          "sources": ["dynamodb_service_authorization"]
+        },
+        "PutItem": {
+          "actions": [
+            {"action": "dynamodb:PutItem", "requirement": "required", "resource_types": ["table"], "access_level": "Write"},
+            {"action": "dynamodb:WriteDataForReplication", "requirement": "conditional", "when": "writing to a multi-account global table replica", "resource_types": ["table"], "access_level": "Write"}
+          ],
+          "sensitive": false,
+          "notes": "WriteDataForReplication is only relevant for multi-account global table replica access.",
+          "sources": ["dynamodb_service_authorization"]
+        },
+        "UpdateItem": {
+          "actions": [
+            {"action": "dynamodb:UpdateItem", "requirement": "required", "resource_types": ["table"], "access_level": "Write"}
+          ],
+          "sensitive": false,
+          "notes": "Direct mapping.",
+          "sources": ["dynamodb_service_authorization"]
+        },
+        "DeleteItem": {
+          "actions": [
+            {"action": "dynamodb:DeleteItem", "requirement": "required", "resource_types": ["table"], "access_level": "Write"},
+            {"action": "dynamodb:WriteDataForReplication", "requirement": "conditional", "when": "deleting from a multi-account global table replica", "resource_types": ["table"], "access_level": "Write"}
+          ],
+          "sensitive": true,
+          "notes": "Deleting items is destructive and should be reviewed.",
+          "sources": ["dynamodb_service_authorization"]
+        },
+        "Query": {
+          "actions": [
+            {"action": "dynamodb:Query", "requirement": "required", "resource_types": ["table", "index"], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "Query can target a table or a secondary index; scope the ARN accordingly.",
+          "sources": ["dynamodb_service_authorization"]
+        },
+        "Scan": {
+          "actions": [
+            {"action": "dynamodb:Scan", "requirement": "required", "resource_types": ["table", "index"], "access_level": "Read"},
+            {"action": "dynamodb:ReadDataForReplication", "requirement": "conditional", "when": "scanning a multi-account global table replica", "resource_types": ["table"], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "Scan can target a table or index; read replication action only applies to replicas.",
+          "sources": ["dynamodb_service_authorization"]
+        },
+        "BatchGetItem": {
+          "actions": [
+            {"action": "dynamodb:BatchGetItem", "requirement": "required", "resource_types": ["table"], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "One request can read from multiple tables; resources must be scoped per referenced table.",
+          "sources": ["dynamodb_service_authorization"]
+        },
+        "BatchWriteItem": {
+          "actions": [
+            {"action": "dynamodb:BatchWriteItem", "requirement": "required", "resource_types": ["table"], "access_level": "Write"}
+          ],
+          "sensitive": false,
+          "notes": "One request can write to multiple tables; resources must be scoped per referenced table.",
+          "sources": ["dynamodb_service_authorization"]
+        },
+        "DescribeTable": {
+          "actions": [
+            {"action": "dynamodb:DescribeTable", "requirement": "required", "resource_types": ["table"], "access_level": "Read"},
+            {"action": "dynamodb:ReadDataForReplication", "requirement": "conditional", "when": "reading a multi-account global table replica", "resource_types": ["table"], "access_level": "Read"},
+            {"action": "dynamodb:ReplicateSettings", "requirement": "conditional", "when": "reading settings for a multi-account global table replica", "resource_types": ["table"], "access_level": "Write"}
+          ],
+          "sensitive": false,
+          "notes": "Replication actions are only relevant to multi-account global table replicas.",
+          "sources": ["dynamodb_service_authorization"]
+        },
+        "DescribeTimeToLive": {
+          "actions": [
+            {"action": "dynamodb:DescribeTimeToLive", "requirement": "required", "resource_types": ["table"], "access_level": "Read"},
+            {"action": "dynamodb:ReadDataForReplication", "requirement": "conditional", "when": "reading a multi-account global table replica", "resource_types": ["table"], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "Replication action is only relevant to multi-account global table replicas.",
+          "sources": ["dynamodb_service_authorization"]
+        },
+        "DeleteTable": {
+          "actions": [
+            {"action": "dynamodb:DeleteTable", "requirement": "required", "resource_types": ["table"], "access_level": "Write"}
+          ],
+          "sensitive": true,
+          "notes": "Deleting a table is destructive and should be reviewed.",
+          "sources": ["dynamodb_service_authorization"]
+        },
+        "ListTables": {
+          "actions": [
+            {"action": "dynamodb:ListTables", "requirement": "required", "resource_types": [], "access_level": "List"}
+          ],
+          "sensitive": false,
+          "notes": "Account/region-level operation; no resource-level scoping.",
+          "sources": ["dynamodb_service_authorization"]
+        },
+        "TransactGetItems": {
+          "actions": [
+            {"action": "dynamodb:GetItem", "requirement": "required", "resource_types": ["table"], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "There is no dynamodb:TransactGetItems IAM action; each item read requires dynamodb:GetItem.",
+          "sources": ["dynamodb_service_authorization"]
+        },
+        "TransactWriteItems": {
+          "actions": [
+            {"action": "dynamodb:ConditionCheckItem", "requirement": "conditional", "when": "transaction includes a ConditionCheck item", "resource_types": ["table"], "access_level": "Read"},
+            {"action": "dynamodb:DeleteItem", "requirement": "conditional", "when": "transaction includes a Delete item", "resource_types": ["table"], "access_level": "Write"},
+            {"action": "dynamodb:PutItem", "requirement": "conditional", "when": "transaction includes a Put item", "resource_types": ["table"], "access_level": "Write"},
+            {"action": "dynamodb:UpdateItem", "requirement": "conditional", "when": "transaction includes an Update item", "resource_types": ["table"], "access_level": "Write"}
+          ],
+          "sensitive": true,
+          "notes": "There is no dynamodb:TransactWriteItems IAM action; permissions depend on the item operations in TransactItems, which must be inspected in the request parameters.",
+          "sources": ["dynamodb_service_authorization"]
+        },
+        "TagResource": {
+          "actions": [
+            {"action": "dynamodb:TagResource", "requirement": "required", "resource_types": ["table", "stream"], "access_level": "Tagging, Write"}
+          ],
+          "sensitive": false,
+          "notes": "Can target tables or streams.",
+          "sources": ["dynamodb_service_authorization"]
+        },
+        "UntagResource": {
+          "actions": [
+            {"action": "dynamodb:UntagResource", "requirement": "required", "resource_types": ["table", "stream"], "access_level": "Tagging, Write"}
+          ],
+          "sensitive": false,
+          "notes": "Can target tables or streams.",
+          "sources": ["dynamodb_service_authorization"]
+        }
+      }
+    },
+    "sqs.amazonaws.com": {
+      "service_prefix": "sqs",
+      "display_name": "Amazon SQS",
+      "sources": ["sqs_service_authorization", "sqs_api_permissions"],
+      "operations": {
+        "SendMessage": {
+          "actions": [
+            {"action": "sqs:SendMessage", "requirement": "required", "resource_types": ["queue"], "access_level": "Write"}
+          ],
+          "sensitive": false,
+          "notes": "Direct mapping.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "SendMessageBatch": {
+          "actions": [
+            {"action": "sqs:SendMessage", "requirement": "required", "resource_types": ["queue"], "access_level": "Write"}
+          ],
+          "sensitive": false,
+          "notes": "There is no sqs:SendMessageBatch IAM action; SendMessageBatch requires sqs:SendMessage.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "ReceiveMessage": {
+          "actions": [
+            {"action": "sqs:ReceiveMessage", "requirement": "required", "resource_types": ["queue"], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "Direct mapping.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "DeleteMessage": {
+          "actions": [
+            {"action": "sqs:DeleteMessage", "requirement": "required", "resource_types": ["queue"], "access_level": "Write"}
+          ],
+          "sensitive": true,
+          "notes": "Deleting messages is destructive and should be reviewed.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "DeleteMessageBatch": {
+          "actions": [
+            {"action": "sqs:DeleteMessage", "requirement": "required", "resource_types": ["queue"], "access_level": "Write"}
+          ],
+          "sensitive": true,
+          "notes": "There is no sqs:DeleteMessageBatch IAM action; DeleteMessageBatch requires sqs:DeleteMessage.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "ChangeMessageVisibility": {
+          "actions": [
+            {"action": "sqs:ChangeMessageVisibility", "requirement": "required", "resource_types": ["queue"], "access_level": "Write"}
+          ],
+          "sensitive": false,
+          "notes": "Direct mapping.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "ChangeMessageVisibilityBatch": {
+          "actions": [
+            {"action": "sqs:ChangeMessageVisibility", "requirement": "required", "resource_types": ["queue"], "access_level": "Write"}
+          ],
+          "sensitive": false,
+          "notes": "There is no sqs:ChangeMessageVisibilityBatch IAM action; requires sqs:ChangeMessageVisibility.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "GetQueueAttributes": {
+          "actions": [
+            {"action": "sqs:GetQueueAttributes", "requirement": "required", "resource_types": ["queue"], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "Direct mapping.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "GetQueueUrl": {
+          "actions": [
+            {"action": "sqs:GetQueueUrl", "requirement": "required", "resource_types": ["queue"], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "Direct mapping.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "CreateQueue": {
+          "actions": [
+            {"action": "sqs:CreateQueue", "requirement": "required", "resource_types": ["queue"], "access_level": "Write"},
+            {"action": "sqs:TagQueue", "requirement": "conditional", "when": "request supplies tags when creating the queue", "resource_types": ["queue"], "access_level": "Tagging, Write"}
+          ],
+          "sensitive": false,
+          "notes": "TagQueue is conditionally required when tags are supplied on creation.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "DeleteQueue": {
+          "actions": [
+            {"action": "sqs:DeleteQueue", "requirement": "required", "resource_types": ["queue"], "access_level": "Write"}
+          ],
+          "sensitive": true,
+          "notes": "Deleting a queue is destructive and should be reviewed.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "SetQueueAttributes": {
+          "actions": [
+            {"action": "sqs:SetQueueAttributes", "requirement": "required", "resource_types": ["queue"], "access_level": "Permissions management, Write"}
+          ],
+          "sensitive": true,
+          "notes": "Can change queue access policy and configuration; treat as privileged.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "ListQueues": {
+          "actions": [
+            {"action": "sqs:ListQueues", "requirement": "required", "resource_types": [], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "There is no resource-level scoping for sqs:ListQueues; resource is '*'.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "PurgeQueue": {
+          "actions": [
+            {"action": "sqs:PurgeQueue", "requirement": "required", "resource_types": ["queue"], "access_level": "Write"}
+          ],
+          "sensitive": true,
+          "notes": "Purges all messages from a queue; destructive and should be reviewed.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "TagQueue": {
+          "actions": [
+            {"action": "sqs:TagQueue", "requirement": "required", "resource_types": ["queue"], "access_level": "Tagging, Write"}
+          ],
+          "sensitive": false,
+          "notes": "Direct mapping.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "UntagQueue": {
+          "actions": [
+            {"action": "sqs:UntagQueue", "requirement": "required", "resource_types": ["queue"], "access_level": "Tagging, Write"}
+          ],
+          "sensitive": false,
+          "notes": "Direct mapping.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "AddPermission": {
+          "actions": [
+            {"action": "sqs:AddPermission", "requirement": "required", "resource_types": ["queue"], "access_level": "Permissions management, Write"}
+          ],
+          "sensitive": true,
+          "notes": "Modifies queue access policy; treat as privileged.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "RemovePermission": {
+          "actions": [
+            {"action": "sqs:RemovePermission", "requirement": "required", "resource_types": ["queue"], "access_level": "Permissions management, Write"}
+          ],
+          "sensitive": true,
+          "notes": "Modifies queue access policy; treat as privileged.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "StartMessageMoveTask": {
+          "actions": [
+            {"action": "sqs:StartMessageMoveTask", "requirement": "required", "resource_types": ["queue"], "access_level": "Write"},
+            {"action": "sqs:ReceiveMessage", "requirement": "required", "resource_types": ["queue"], "access_level": "Read"},
+            {"action": "sqs:DeleteMessage", "requirement": "required", "resource_types": ["queue"], "access_level": "Write"},
+            {"action": "sqs:GetQueueAttributes", "requirement": "required", "resource_types": ["queue"], "access_level": "Read"},
+            {"action": "sqs:SendMessage", "requirement": "required", "resource_types": ["queue"], "access_level": "Write"}
+          ],
+          "sensitive": true,
+          "notes": "Moves messages between source and destination queues; requires multiple SQS actions across the involved queues.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        },
+        "ListMessageMoveTasks": {
+          "actions": [
+            {"action": "sqs:ListMessageMoveTasks", "requirement": "required", "resource_types": ["queue"], "access_level": "Read"},
+            {"action": "sqs:GetQueueAttributes", "requirement": "required", "resource_types": ["queue"], "access_level": "Read"}
+          ],
+          "sensitive": false,
+          "notes": "Requires both ListMessageMoveTasks and GetQueueAttributes.",
+          "sources": ["sqs_service_authorization", "sqs_api_permissions"]
+        }
+      }
+    }
+  }
+}

@@ -14,9 +14,19 @@ import typer
 from byaku import __version__
 from byaku.cloudtrail import CloudTrailError, CloudTrailEvent, load_events
 from byaku.identity import IdentityFilterError, filter_events
-from byaku.policy import build_policy, policy_to_dict
+from byaku.policy import (
+    build_policy,
+    check_policy_coverage,
+    policy_to_dict,
+    simulation_requests,
+)
 from byaku.report import build_evidence, evidence_to_dict, render_review_markdown
-from byaku.validation import PolicyValidationResult, validate_policy_document
+from byaku.validation import (
+    PolicySimulationResult,
+    PolicyValidationResult,
+    simulate_policy_document,
+    validate_policy_document,
+)
 
 app = typer.Typer(
     name="byaku",
@@ -74,6 +84,34 @@ ValidatePolicyOption = Annotated[
             "Opt in to AWS IAM Access Analyzer ValidatePolicy via boto3. Requires AWS "
             "credentials and network; policy.json is still written to disk."
         ),
+    ),
+]
+SimulatePolicyOption = Annotated[
+    bool,
+    typer.Option(
+        "--simulate-policy",
+        help=(
+            "Opt in to AWS IAM SimulatePrincipalPolicy positive/negative checks via boto3. "
+            "Requires an existing principal ARN and AWS credentials/network."
+        ),
+    ),
+]
+AwsProfileOption = Annotated[
+    str | None,
+    typer.Option("--aws-profile", help="AWS profile name for opt-in AWS validation."),
+]
+AwsRegionOption = Annotated[
+    str | None,
+    typer.Option("--aws-region", help="AWS region for opt-in AWS validation."),
+]
+PolicyPathOption = Annotated[
+    Path,
+    typer.Option(
+        "--policy",
+        exists=True,
+        dir_okay=False,
+        readable=True,
+        help="Path to an IAM policy JSON document to validate.",
     ),
 ]
 
@@ -218,6 +256,9 @@ def generate(
     output: OutputOption = Path("./out"),
     reference_time: ReferenceTimeOption = None,
     validate_policy: ValidatePolicyOption = False,
+    simulate_policy: SimulatePolicyOption = False,
+    aws_profile: AwsProfileOption = None,
+    aws_region: AwsRegionOption = None,
 ) -> None:
     """Generate policy.json, evidence.json, and review.md review artifacts."""
     _validate_common(logs, principal, days)
@@ -230,6 +271,7 @@ def generate(
     filtered = _filter_or_exit(events, principal, days, reference)
     evidence = build_evidence(filtered.events)
     draft = build_policy(evidence, filtered.principal_arn)
+    coverage = check_policy_coverage(draft)
 
     policy_document = policy_to_dict(draft)
     validation_result: PolicyValidationResult | None = None
@@ -240,18 +282,47 @@ def generate(
                 error="No deployable policy was generated; validation skipped.",
             )
         else:
-            validation_result = validate_policy_document(policy_document)
+            validation_result = validate_policy_document(
+                policy_document, profile_name=aws_profile, region_name=aws_region
+            )
+
+    simulation_result: PolicySimulationResult | None = None
+    if simulate_policy:
+        if policy_document is None:
+            simulation_result = PolicySimulationResult(
+                status="not_run",
+                error="No deployable policy was generated; simulation skipped.",
+            )
+        else:
+            simulation_result = simulate_policy_document(
+                policy_document,
+                filtered.principal_arn,
+                simulation_requests(draft),
+                profile_name=aws_profile,
+                region_name=aws_region,
+            )
 
     contents: dict[str, str | None] = {
         "policy.json": (
             None if policy_document is None else json.dumps(policy_document, indent=2) + "\n"
         ),
         "evidence.json": json.dumps(
-            evidence_to_dict(evidence, validation=validation_result), indent=2
+            evidence_to_dict(
+                evidence,
+                validation=validation_result,
+                simulation=simulation_result,
+                coverage=coverage,
+            ),
+            indent=2,
         )
         + "\n",
         "review.md": render_review_markdown(
-            evidence, draft, filter_result=filtered, validation=validation_result
+            evidence,
+            draft,
+            filter_result=filtered,
+            validation=validation_result,
+            simulation=simulation_result,
+            coverage=coverage,
         ),
     }
     try:
@@ -268,6 +339,14 @@ def generate(
         typer.echo("No deployable policy generated; policy.json was not written.")
     typer.echo(f"Evidence: {output / 'evidence.json'}")
     typer.echo(f"Review: {output / 'review.md'}")
+
+    should_fail = False
+    if not coverage.ok:
+        typer.echo(
+            "Error: Policy coverage check failed; generated policy does not match evidence.",
+            err=True,
+        )
+        should_fail = True
     if validation_result is not None:
         if validation_result.status == "passed":
             typer.echo("AWS IAM Access Analyzer validation: passed (no findings).")
@@ -276,6 +355,12 @@ def generate(
                 "AWS IAM Access Analyzer validation: "
                 f"{len(validation_result.findings)} finding(s); see review.md."
             )
+            if validation_result.has_errors:
+                typer.echo(
+                    "Error: Access Analyzer returned ERROR findings; policy is NOT deployable.",
+                    err=True,
+                )
+                should_fail = True
         elif validation_result.status == "not_run":
             typer.echo(
                 "AWS IAM Access Analyzer validation: not run "
@@ -287,7 +372,70 @@ def generate(
                 f"{validation_result.error or 'unknown error'}",
                 err=True,
             )
-            raise typer.Exit(code=1)
+            should_fail = True
+    if simulation_result is not None:
+        if simulation_result.status == "passed":
+            typer.echo(
+                f"AWS IAM policy simulation: passed ({len(simulation_result.checks)} checks)."
+            )
+        elif simulation_result.status == "findings":
+            typer.echo(
+                "AWS IAM policy simulation: "
+                f"{len(simulation_result.failed_checks)} check(s) failed; see review.md.",
+                err=True,
+            )
+            should_fail = True
+        elif simulation_result.status == "not_run":
+            typer.echo(
+                "AWS IAM policy simulation: not run "
+                f"({simulation_result.error or 'skipped'})."
+            )
+        else:
+            typer.echo(
+                "AWS IAM policy simulation failed to run: "
+                f"{simulation_result.error or 'unknown error'}",
+                err=True,
+            )
+            should_fail = True
+    if should_fail:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def validate(
+    policy: PolicyPathOption,
+    aws_profile: AwsProfileOption = None,
+    aws_region: AwsRegionOption = None,
+) -> None:
+    """Validate an existing IAM policy JSON file with AWS IAM Access Analyzer."""
+    try:
+        data = json.loads(policy.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        typer.echo(f"Error: Could not read policy JSON {policy}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if not isinstance(data, dict):
+        typer.echo("Error: Policy document must be a JSON object.", err=True)
+        raise typer.Exit(code=1)
+
+    result = validate_policy_document(
+        data, profile_name=aws_profile, region_name=aws_region
+    )
+    if result.status == "passed":
+        typer.echo("AWS IAM Access Analyzer validation: passed (no findings).")
+        return
+    if result.status == "failed":
+        typer.echo(
+            f"Error: AWS IAM Access Analyzer validation failed to run: {result.error}",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    for finding in result.findings:
+        link = f" ({finding.learn_more_link})" if finding.learn_more_link else ""
+        typer.echo(
+            f"[{finding.finding_type}] {finding.issue_code}: {finding.message}{link}"
+        )
+    if result.has_errors:
+        raise typer.Exit(code=1)
 
 
 def main() -> None:

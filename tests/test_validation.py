@@ -3,9 +3,12 @@ import json
 from typer.testing import CliRunner
 
 from byaku.cli import app
+from byaku.policy import SimulationRequest
 from byaku.validation import (
+    PolicySimulationResult,
     PolicyValidationFinding,
     PolicyValidationResult,
+    simulate_policy_document,
     validate_policy_document,
 )
 
@@ -168,7 +171,7 @@ def test_cli_validation_is_opt_in_and_not_called_by_default(tmp_path, monkeypatc
 def test_cli_validation_passed_renders_review_and_evidence(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "byaku.cli.validate_policy_document",
-        lambda doc: PolicyValidationResult(status="passed"),
+        lambda doc, **kwargs: PolicyValidationResult(status="passed"),
     )
     result, out = invoke_generate(tmp_path, "--validate-policy")
     assert result.exit_code == 0, result.output
@@ -190,7 +193,7 @@ def test_cli_validation_findings_rendered(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         "byaku.cli.validate_policy_document",
-        lambda doc: PolicyValidationResult(status="findings", findings=(finding,)),
+        lambda doc, **kwargs: PolicyValidationResult(status="findings", findings=(finding,)),
     )
     result, out = invoke_generate(tmp_path, "--validate-policy")
     assert result.exit_code == 0, result.output
@@ -209,7 +212,7 @@ def test_cli_validation_findings_rendered(tmp_path, monkeypatch):
 def test_cli_validation_failure_writes_artifacts_and_exits_nonzero(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "byaku.cli.validate_policy_document",
-        lambda doc: PolicyValidationResult(status="failed", error="NoCredentialsError: none"),
+        lambda doc, **kwargs: PolicyValidationResult(status="failed", error="NoCredentialsError: none"),
     )
     result, out = invoke_generate(tmp_path, "--validate-policy")
     assert result.exit_code == 1
@@ -221,6 +224,184 @@ def test_cli_validation_failure_writes_artifacts_and_exits_nonzero(tmp_path, mon
     assert "was NOT validated" in review
     evidence = json.loads((out / "evidence.json").read_text(encoding="utf-8"))
     assert evidence["policy_validation"]["status"] == "failed"
+
+
+class FakeSimClient:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def simulate_principal_policy(self, **kwargs):
+        self.calls.append(kwargs)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+def test_simulate_policy_positive_and_negative_checks():
+    client = FakeSimClient(
+        [
+            {
+                "EvaluationResults": [
+                    {
+                        "EvalDecision": "allowed",
+                        "MatchedStatements": [{"Sid": "ObservedS3GetObject"}],
+                    }
+                ]
+            },
+            {"EvaluationResults": [{"EvalDecision": "implicitDeny"}]},
+        ]
+    )
+    result = simulate_policy_document(
+        policy_doc(),
+        "arn:aws:iam::123456789012:user/alice",
+        [
+            SimulationRequest(
+                action="s3:GetObject",
+                resource="arn:aws:s3:::example-bucket/app.json",
+                expected="allowed",
+            ),
+            SimulationRequest(
+                action="iam:CreateUser",
+                resource="arn:aws:s3:::example-bucket/app.json",
+                expected="denied",
+            ),
+        ],
+        client=client,
+    )
+    assert result.status == "passed"
+    assert len(result.checks) == 2
+    assert result.checks[0].passed is True
+    assert result.checks[0].matched_statement == "ObservedS3GetObject"
+    assert result.checks[1].passed is True
+    assert client.calls[0]["PolicySourceArn"] == "arn:aws:iam::123456789012:user/alice"
+    assert json.loads(client.calls[0]["PolicyInputList"][0]) == policy_doc()
+
+
+def test_simulate_policy_reports_failed_checks_and_errors():
+    client = FakeSimClient(
+        [
+            {"EvaluationResults": [{"EvalDecision": "implicitDeny"}]},
+            RuntimeError("no permission to simulate"),
+        ]
+    )
+    result = simulate_policy_document(
+        policy_doc(),
+        "arn:aws:iam::123456789012:user/alice",
+        [
+            SimulationRequest(
+                action="s3:GetObject",
+                resource="arn:aws:s3:::example-bucket/app.json",
+                expected="allowed",
+            ),
+            SimulationRequest(action="iam:CreateUser", resource="*", expected="denied"),
+        ],
+        client=client,
+    )
+    assert result.status == "failed"
+    assert result.checks[0].passed is False
+    assert result.checks[1].error is not None
+    assert "no permission to simulate" in (result.checks[1].error or "")
+
+
+def test_cli_validation_error_findings_exit_nonzero(tmp_path, monkeypatch):
+    finding = PolicyValidationFinding(
+        finding_type="ERROR",
+        issue_code="INVALID_ACTION",
+        message="Unknown action",
+    )
+    monkeypatch.setattr(
+        "byaku.cli.validate_policy_document",
+        lambda doc, **kwargs: PolicyValidationResult(status="findings", findings=(finding,)),
+    )
+    result, out = invoke_generate(tmp_path, "--validate-policy")
+    assert result.exit_code == 1
+    assert "NOT deployable" in result.output
+    assert (out / "policy.json").exists()
+    review = (out / "review.md").read_text(encoding="utf-8")
+    assert "NOT DEPLOYABLE" in review
+
+
+def test_cli_simulation_opt_in_and_render(tmp_path, monkeypatch):
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("simulation should not run without --simulate-policy")
+
+    monkeypatch.setattr("byaku.cli.simulate_policy_document", fail_if_called)
+    result, _ = invoke_generate(tmp_path)
+    assert result.exit_code == 0, result.output
+
+    def fake_simulate(doc, principal, checks, **kwargs):
+        return PolicySimulationResult(status="passed", checks=())
+
+    monkeypatch.setattr("byaku.cli.simulate_policy_document", fake_simulate)
+    monkeypatch.setattr(
+        "byaku.cli.validate_policy_document",
+        lambda doc, **kwargs: PolicyValidationResult(status="passed"),
+    )
+    result, out = invoke_generate(
+        tmp_path,
+        "--simulate-policy",
+        "--aws-profile",
+        "byaku-dev",
+        "--aws-region",
+        "us-east-2",
+    )
+    assert result.exit_code == 0, result.output
+    assert "policy simulation: passed" in result.output
+    review = (out / "review.md").read_text(encoding="utf-8")
+    assert "AWS IAM policy simulation" in review
+    assert "Policy coverage check" in review
+    assert "Passed: every included evidence item is covered" in review
+    evidence = json.loads((out / "evidence.json").read_text(encoding="utf-8"))
+    assert evidence["policy_simulation"]["status"] == "passed"
+    assert evidence["policy_coverage"]["ok"] is True
+
+
+def test_standalone_validate_command(tmp_path, monkeypatch):
+    policy_file = tmp_path / "policy.json"
+    policy_file.write_text(json.dumps(policy_doc()), encoding="utf-8")
+    captured = {}
+
+    def fake_validate(doc, **kwargs):
+        captured["doc"] = doc
+        captured["kwargs"] = kwargs
+        return PolicyValidationResult(status="passed")
+
+    monkeypatch.setattr("byaku.cli.validate_policy_document", fake_validate)
+    result = runner.invoke(
+        app,
+        [
+            "validate",
+            "--policy",
+            str(policy_file),
+            "--aws-profile",
+            "byaku-dev",
+            "--aws-region",
+            "us-east-2",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "validation: passed" in result.output
+    assert captured["doc"] == policy_doc()
+    assert captured["kwargs"] == {"profile_name": "byaku-dev", "region_name": "us-east-2"}
+
+
+def test_standalone_validate_error_findings_exit_nonzero(tmp_path, monkeypatch):
+    policy_file = tmp_path / "policy.json"
+    policy_file.write_text(json.dumps(policy_doc()), encoding="utf-8")
+    finding = PolicyValidationFinding(
+        finding_type="ERROR", issue_code="BAD", message="Broken policy"
+    )
+    monkeypatch.setattr(
+        "byaku.cli.validate_policy_document",
+        lambda doc, **kwargs: PolicyValidationResult(status="findings", findings=(finding,)),
+    )
+    result = runner.invoke(app, ["validate", "--policy", str(policy_file)])
+    assert result.exit_code == 1
+    assert "INVALID" not in result.output
+    assert "BAD" in result.output
+    assert "Broken policy" in result.output
 
 
 def test_cli_validation_skipped_safely_when_no_deployable_policy(tmp_path, monkeypatch):

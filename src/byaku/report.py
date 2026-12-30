@@ -13,9 +13,14 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from byaku.cloudtrail import CloudTrailEvent
-from byaku.permissions import resolve_event, triggered_conditional_actions
+from byaku.permissions import (
+    condition_evidence_for,
+    resolve_event,
+    triggered_conditional_actions,
+)
 
 
 @dataclass(frozen=True)
@@ -41,6 +46,8 @@ class RecommendationEvidence:
     principal_attribution_note: str | None = None
     status: str = "observed"
     unresolved_dependencies: tuple[str, ...] = ()
+    condition_evidence: tuple[str, ...] = ()
+    scoped_resources: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -148,6 +155,49 @@ def _base_fields(event: CloudTrailEvent) -> dict[str, Any]:
 
 def _dedupe(items: Iterable[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(items))
+
+
+def _resolve_role_resources(
+    event: CloudTrailEvent, resources: tuple[str, ...], role: str | None
+) -> tuple[str, ...]:
+    """Resolve source/destination resources for S3 CopyObject when possible."""
+    if not role or len(resources) <= 1:
+        return resources
+    if event.event_name != "CopyObject" or role not in {"source", "destination"}:
+        return resources
+    params = event.request_parameters or {}
+    lowered = {str(key).lower(): value for key, value in params.items()}
+
+    def param(*names: str) -> str | None:
+        for name in names:
+            value = lowered.get(name.lower())
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    def resource_suffix(arn: str) -> str:
+        parts = arn.split(":", 5)
+        return parts[-1].lstrip("/") if len(parts) == 6 else arn.lstrip("/")
+
+    if role == "source":
+        copy_source = param("x-amz-copy-source", "copySource")
+        if not copy_source:
+            return resources
+        target = unquote(copy_source.split("?", 1)[0]).lstrip("/")
+        matches = tuple(arn for arn in resources if resource_suffix(arn) == target)
+        if len(matches) == 1:
+            return matches
+        return resources
+
+    bucket = param("bucketName", "bucket")
+    key = param("key")
+    if not bucket or not key:
+        return resources
+    target = f"{bucket}/{key}"
+    matches = tuple(arn for arn in resources if resource_suffix(arn) == target)
+    if len(matches) == 1:
+        return matches
+    return resources
 
 
 def build_evidence(
@@ -274,11 +324,15 @@ def build_evidence(
             unresolved_dependencies = tuple(
                 dict.fromkeys(condition.action for condition in applicable_triggered)
             )
+            condition_evidence = condition_evidence_for(event, applicable_triggered)
             for dependency in unresolved_dependencies:
                 action_warnings.append(
                     f"Unresolved mandatory dependency {dependency}; excluded from automatic "
                     "policy grants."
                 )
+            scoped_resources = _resolve_role_resources(
+                event, base["resources"], role
+            )
             resource_requirement_met = has_resources or resource_less_action
             recommendation_status = (
                 "observed"
@@ -301,6 +355,8 @@ def build_evidence(
                     warnings=_dedupe(action_warnings),
                     status=recommendation_status,
                     unresolved_dependencies=unresolved_dependencies,
+                    condition_evidence=condition_evidence,
+                    scoped_resources=scoped_resources,
                 )
             )
             recommendations_count += 1
@@ -351,7 +407,10 @@ def _jsonable(value: Any) -> Any:
 
 
 def evidence_to_dict(
-    report: EvidenceReport, validation: Any | None = None
+    report: EvidenceReport,
+    validation: Any | None = None,
+    simulation: Any | None = None,
+    coverage: Any | None = None,
 ) -> dict[str, Any]:
     """Convert an EvidenceReport into JSON-serializable data."""
     data = {
@@ -368,17 +427,34 @@ def evidence_to_dict(
     }
     if validation is not None:
         data["policy_validation"] = _jsonable(asdict(validation))
+    if simulation is not None:
+        data["policy_simulation"] = _jsonable(asdict(simulation))
+    if coverage is not None:
+        data["policy_coverage"] = _jsonable(asdict(coverage))
     return data
 
 
 def write_evidence_json(
-    report: EvidenceReport, path: str | Path, validation: Any | None = None
+    report: EvidenceReport,
+    path: str | Path,
+    validation: Any | None = None,
+    simulation: Any | None = None,
+    coverage: Any | None = None,
 ) -> Path:
     """Write an evidence report to a UTF-8 JSON file."""
     output_path = Path(path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
-        json.dumps(evidence_to_dict(report, validation=validation), indent=2) + "\n",
+        json.dumps(
+            evidence_to_dict(
+                report,
+                validation=validation,
+                simulation=simulation,
+                coverage=coverage,
+            ),
+            indent=2,
+        )
+        + "\n",
         encoding="utf-8",
     )
     return output_path
@@ -401,6 +477,8 @@ def render_review_markdown(
     draft: Any,
     filter_result: Any | None = None,
     validation: Any | None = None,
+    simulation: Any | None = None,
+    coverage: Any | None = None,
 ) -> str:
     """Render a human-readable review.md with provenance and coverage limits."""
     lines: list[str] = ["# Byaku Review", "", "## Analysis", ""]
@@ -526,10 +604,16 @@ def render_review_markdown(
             "policy is sufficient for the workload."
         )
     else:
-        lines.append(
-            f"Findings ({len(validation.findings)}): Access Analyzer reported the following "
-            "issues. Findings do not prove policy sufficiency."
-        )
+        if getattr(validation, "has_errors", False):
+            lines.append(
+                "NOT DEPLOYABLE: Access Analyzer returned ERROR finding(s). Findings do not "
+                "prove policy sufficiency."
+            )
+        else:
+            lines.append(
+                f"Findings ({len(validation.findings)}): Access Analyzer reported the following "
+                "issues. Findings do not prove policy sufficiency."
+            )
         lines.append("")
         for finding in validation.findings:
             link = (
@@ -538,6 +622,55 @@ def render_review_markdown(
             lines.append(
                 f"- [{finding.finding_type}] `{finding.issue_code}`: {finding.message}{link}"
             )
+    lines.append("")
+
+    lines.append("## AWS IAM policy simulation")
+    lines.append("")
+    if simulation is None:
+        lines.append("Not requested (offline mode). No live IAM simulation was performed.")
+    elif simulation.status == "not_run":
+        lines.append(f"Not run: {simulation.error or 'simulation was skipped.'}")
+    elif simulation.status == "failed":
+        lines.append(
+            "Simulation failed to run: "
+            f"{simulation.error or 'unknown error'}. The policy behavior was NOT simulated."
+        )
+    elif simulation.status == "passed":
+        lines.append(
+            f"Passed: all {len(simulation.checks)} simulation check(s) matched expected "
+            "allow/deny behavior. This does not prove runtime sufficiency."
+        )
+    else:
+        failed = getattr(simulation, "failed_checks", ())
+        lines.append(
+            f"Findings: {len(failed)} of {len(simulation.checks)} simulation check(s) did not "
+            "match expected behavior."
+        )
+        lines.append("")
+        for check in simulation.checks:
+            status = "PASS" if check.passed else "FAIL"
+            error = f"; error: {check.error}" if check.error else ""
+            lines.append(
+                f"- [{status}] `{check.action}` on `{check.resource}` expected "
+                f"`{check.expected}`, got `{check.decision}`{error}"
+            )
+    lines.append("")
+
+    lines.append("## Policy coverage check")
+    lines.append("")
+    if coverage is None:
+        lines.append("Coverage check was not recorded.")
+    elif coverage.ok:
+        lines.append(
+            "Passed: every included evidence item is covered by the policy, and every policy "
+            "grant is backed by included evidence."
+        )
+    else:
+        lines.append("FAILED: policy and evidence do not match exactly.")
+        for item in coverage.missing_coverage:
+            lines.append(f"- Missing coverage: `{item}`")
+        for item in coverage.overbroad_grants:
+            lines.append(f"- Overbroad grant: `{item}`")
     lines.append("")
 
     lines.append("## Coverage limitations")
@@ -565,13 +698,20 @@ def write_review_markdown(
     path: str | Path,
     filter_result: Any | None = None,
     validation: Any | None = None,
+    simulation: Any | None = None,
+    coverage: Any | None = None,
 ) -> Path:
     """Write review.md to disk."""
     output_path = Path(path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
         render_review_markdown(
-            report, draft, filter_result=filter_result, validation=validation
+            report,
+            draft,
+            filter_result=filter_result,
+            validation=validation,
+            simulation=simulation,
+            coverage=coverage,
         ),
         encoding="utf-8",
     )

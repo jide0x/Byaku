@@ -465,6 +465,51 @@ def triggered_conditional_actions(
     )
 
 
+def condition_evidence_for(
+    event: CloudTrailEvent, actions: tuple[ActionMapping, ...]
+) -> tuple[str, ...]:
+    """Return concise request/response evidence that triggered conditions."""
+    if not actions:
+        return ()
+    tokens: set[str] = set()
+    for action in actions:
+        name = action.action.lower()
+        if "kms" in name or "decrypt" in name or "generatedatakey" in name:
+            tokens.update({"kms", "server-side-encryption", "sse"})
+        for token in (
+            "acl",
+            "accesscontrol",
+            "tag",
+            "retention",
+            "legal-hold",
+            "legalhold",
+            "object-lock",
+            "objectlock",
+            "versioning",
+            "ownership",
+            "replica",
+            "replication",
+            "globaltable",
+            "governance",
+        ):
+            if token in name:
+                tokens.add(token)
+        if "bypassgovernanceretention" in name:
+            tokens.update({"bypass-governance", "bypassgovernance", "governance"})
+        if "replication" in name or "replicatesettings" in name:
+            tokens.update({"replica", "replication", "globaltable"})
+
+    evidence: list[str] = []
+    for key, value in _parameter_pairs(event):
+        haystack = f"{key}={_value_text(value)}"
+        if any(token in haystack for token in tokens):
+            value_text = str(value)
+            if len(value_text) > 120:
+                value_text = value_text[:117] + "..."
+            evidence.append(f"{key}={value_text}")
+    return tuple(dict.fromkeys(evidence))
+
+
 def resolve_event(event: CloudTrailEvent) -> PermissionResolution:
     """Resolve one normalized CloudTrail event into conservative IAM actions.
 

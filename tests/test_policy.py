@@ -3,7 +3,13 @@ from datetime import UTC, datetime
 
 from byaku.cloudtrail import normalize_event
 from byaku.identity import filter_events
-from byaku.policy import build_policy, policy_to_dict, write_policy_json
+from byaku.policy import (
+    build_policy,
+    check_policy_coverage,
+    policy_to_dict,
+    simulation_requests,
+    write_policy_json,
+)
 from byaku.report import build_evidence, render_review_markdown
 
 ALICE = "arn:aws:iam::123456789012:user/alice"
@@ -252,6 +258,62 @@ def test_deduplication_and_deterministic_sorting():
         "arn:aws:s3:::zeta/object",
     ]
     assert len(draft.included_decisions) == 4
+
+
+def test_copy_object_roles_resolved_from_request_parameters():
+    source = "arn:aws:s3:::source-bucket/key"
+    destination = "arn:aws:s3:::dest-bucket/key"
+    _, draft = make_policy(
+        event(
+            "CopyObject",
+            "s3.amazonaws.com",
+            resources=[{"ARN": destination}, {"ARN": source}],
+            requestParameters={
+                "bucketName": "dest-bucket",
+                "key": "key",
+                "x-amz-copy-source": "/source-bucket/key",
+            },
+        )
+    )
+    document = policy_to_dict(draft)
+    assert document is not None
+    by_action = {s["Action"][0]: s["Resource"] for s in document["Statement"]}
+    assert by_action == {"s3:PutObject": [destination], "s3:GetObject": [source]}
+
+
+def test_condition_evidence_is_preserved():
+    evidence, draft = make_policy(
+        event(
+            "PutObject",
+            "s3.amazonaws.com",
+            requestParameters={"x-amz-server-side-encryption": "aws:kms"},
+        )
+    )
+    rec = evidence.recommendations[0]
+    assert rec.unresolved_dependencies == ("kms:GenerateDataKey",)
+    assert any("server-side-encryption=aws:kms" in item for item in rec.condition_evidence)
+    assert draft.has_deployable_policy is False
+
+
+def test_policy_coverage_check_and_simulation_requests():
+    _, draft = make_policy(
+        event("GetObject", "s3.amazonaws.com"),
+        event("SendMessage", "sqs.amazonaws.com", resources=[{"ARN": QUEUE_ARN}]),
+    )
+    coverage = check_policy_coverage(draft)
+    assert coverage.ok is True
+    assert coverage.missing_coverage == ()
+    assert coverage.overbroad_grants == ()
+
+    requests = simulation_requests(draft)
+    positives = [r for r in requests if r.expected == "allowed"]
+    negatives = [r for r in requests if r.expected == "denied"]
+    assert {(r.action, r.resource) for r in positives} == {
+        ("s3:GetObject", OBJECT_ARN),
+        ("sqs:SendMessage", QUEUE_ARN),
+    }
+    assert len(negatives) == 2
+    assert all(r.action not in {"s3:GetObject", "sqs:SendMessage"} for r in negatives)
 
 
 def test_ambiguous_source_destination_roles_are_excluded():

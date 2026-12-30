@@ -105,6 +105,16 @@ def filter_events(
         )
     if total == 0:
         warnings.append("No CloudTrail events were loaded.")
+    if selected:
+        if days < 7:
+            warnings.append(
+                f"Analysis window is short ({days} day(s)); infrequent operations may be missing."
+            )
+        if len(selected) < 5:
+            warnings.append(
+                f"Only {len(selected)} event(s) matched the selected principal and window; "
+                "coverage may be too small to establish least privilege."
+            )
 
     return FilterResult(
         principal_arn=principal_arn,

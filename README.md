@@ -26,16 +26,28 @@ byaku generate --logs ./examples/cloudtrail.json \
 `--logs` accepts a JSON/JSONL/gzip file or a directory of export files. Use
 `--reference-time <UTC ISO-8601>` to make the analysis window deterministic.
 
-Policy validation is opt-in and requires AWS credentials/network:
+Every `generate` run also performs an offline policy coverage check proving the
+generated statements match the included evidence and contain no unbacked grants.
+
+Optional AWS checks are opt-in and require AWS credentials/network:
 
 ```sh
 byaku generate ... --validate-policy
+byaku generate ... --simulate-policy
+byaku validate --policy ./out/policy.json
 ```
 
-This calls AWS IAM Access Analyzer `ValidatePolicy` via boto3 and records findings
-in `review.md` and `evidence.json`. It validates policy language/security findings,
-not whether the policy is sufficient for the workload. Without the flag, the
-pipeline remains completely offline.
+- `--validate-policy` calls AWS IAM Access Analyzer `ValidatePolicy` and records
+  findings in `review.md` and `evidence.json`; ERROR findings make the run
+  non-deployable.
+- `--simulate-policy` calls IAM `SimulatePrincipalPolicy` for positive observed
+  action/resource pairs and negative probes. The principal must exist in AWS.
+- `--aws-profile` / `--aws-region` select AWS credentials/region for either check.
+  AWS CLI login profiles need `uv pip install 'botocore[crt]'`.
+
+These checks validate language, findings, and simulated allow/deny behavior; they
+do not prove the policy is sufficient for the workload. Without the opt-in flags,
+the pipeline remains completely offline.
 
 `generate` writes:
 

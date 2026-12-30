@@ -37,6 +37,31 @@ class PolicyDecision:
 
 
 @dataclass(frozen=True)
+class PolicyCoverageCheck:
+    """Offline check that the policy matches its evidence exactly."""
+
+    ok: bool
+    missing_coverage: tuple[str, ...] = ()
+    overbroad_grants: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "missing_coverage": list(self.missing_coverage),
+            "overbroad_grants": list(self.overbroad_grants),
+        }
+
+
+@dataclass(frozen=True)
+class SimulationRequest:
+    """One expected allow/deny case for AWS IAM policy simulation."""
+
+    action: str
+    resource: str
+    expected: str
+
+
+@dataclass(frozen=True)
 class PolicyDraft:
     """Deployable policy statements plus provenance-preserving decisions."""
 
@@ -268,7 +293,7 @@ def _decide_recommendation(
             True,
         )
 
-    resources = tuple(dict.fromkeys(rec.resources))
+    resources = tuple(dict.fromkeys(rec.scoped_resources or rec.resources))
     if not resources:
         return (
             _excluded(
@@ -473,6 +498,89 @@ def build_policy(report: EvidenceReport, principal_arn: str) -> PolicyDraft:
         decisions=tuple(decisions),
         warnings=tuple(dict.fromkeys(warnings)),
     )
+
+
+def check_policy_coverage(draft: PolicyDraft) -> PolicyCoverageCheck:
+    """Check that included evidence and generated statements back each other exactly."""
+    statement_map: dict[str, set[str]] = {}
+    for statement in draft.statements:
+        actions = statement.get("Action", [])
+        resources = set(statement.get("Resource", []))
+        if isinstance(actions, str):
+            actions = [actions]
+        for action in actions:
+            statement_map.setdefault(str(action), set()).update(str(r) for r in resources)
+
+    decision_map: dict[str, set[str]] = {}
+    for decision in draft.included_decisions:
+        if decision.action:
+            decision_map.setdefault(decision.action, set()).update(decision.resources)
+
+    missing: list[str] = []
+    for action, expected_resources in sorted(decision_map.items()):
+        granted_resources = statement_map.get(action, set())
+        if "*" in granted_resources:
+            continue
+        for resource in sorted(expected_resources):
+            if resource not in granted_resources:
+                missing.append(f"{action} on {resource}")
+
+    overbroad: list[str] = []
+    for action, granted_resources in sorted(statement_map.items()):
+        observed_resources = decision_map.get(action, set())
+        for resource in sorted(granted_resources):
+            if "*" in observed_resources:
+                continue
+            if resource not in observed_resources:
+                overbroad.append(f"{action} on {resource}")
+
+    return PolicyCoverageCheck(
+        ok=not missing and not overbroad,
+        missing_coverage=tuple(missing),
+        overbroad_grants=tuple(overbroad),
+    )
+
+
+def simulation_requests(draft: PolicyDraft) -> tuple[SimulationRequest, ...]:
+    """Build positive and negative policy simulation probes from a policy draft."""
+    positive_pairs: set[tuple[str, str]] = set()
+    action_set: set[str] = set()
+    for decision in draft.included_decisions:
+        if not decision.action:
+            continue
+        action_set.add(decision.action)
+        for resource in decision.resources:
+            positive_pairs.add((decision.action, resource))
+
+    requests = [
+        SimulationRequest(action=action, resource=resource, expected="allowed")
+        for action, resource in sorted(positive_pairs)
+    ]
+
+    observed_resources = sorted({r for _, r in positive_pairs if r != "*"})
+    probe_resource = observed_resources[0] if observed_resources else "*"
+    candidates = [
+        "iam:CreateUser",
+        "iam:DeleteUser",
+        "ec2:RunInstances",
+        "s3:DeleteBucket",
+        "sqs:DeleteQueue",
+        "dynamodb:DeleteTable",
+        "s3:DeleteObject",
+    ]
+    negatives_added = 0
+    for candidate in candidates:
+        if candidate in action_set:
+            continue
+        requests.append(
+            SimulationRequest(
+                action=candidate, resource=probe_resource, expected="denied"
+            )
+        )
+        negatives_added += 1
+        if negatives_added == 2:
+            break
+    return tuple(requests)
 
 
 def policy_to_dict(draft: PolicyDraft) -> dict[str, Any] | None:
